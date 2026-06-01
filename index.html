@@ -362,8 +362,9 @@
   .wp-loc:focus { border-color: var(--accent); }
   .wp-search { background: var(--accent); color: #000; border: none; border-radius: 6px; font-family: inherit; font-size: 10px; font-weight: 600; padding: 6px 10px; cursor: pointer; white-space: nowrap; touch-action: manipulation; }
   .wp-resolved { font-size: 9px; color: var(--accent); margin-top: 1px; }
-  .wp-results { background: var(--surface2); border: 1px solid var(--border); border-radius: 6px; margin-top: 2px; }
-  .wp-result-item { padding: 7px 10px; font-size: 10px; color: var(--text); border-bottom: 1px solid var(--border); cursor: pointer; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+  .wp-results { border-radius: 6px; margin-top: 2px; overflow: hidden; background: var(--surface2); }
+  .wp-results:empty { display: none !important; }
+  .wp-result-item { display: block; width: 100%; padding: 7px 10px; font-size: 10px; color: var(--text); background: var(--surface2); border: none; border-bottom: 1px solid var(--border); cursor: pointer; -webkit-tap-highlight-color: transparent; touch-action: manipulation; text-align: left; font-family: inherit; }
   .wp-result-item:last-child { border-bottom: none; }
   .wp-result-item:hover { background: var(--border); }
 
@@ -623,14 +624,25 @@ function buildName(item) {
   return p.length ? p.join(', ') : item.display_name.split(',').slice(0,3).join(',');
 }
 
-async function fetchWeather(lat, lon) {
+async function fetchWeather(lat, lon, attempt=1) {
   const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}`
     + `&hourly=weathercode,precipitation_probability,precipitation,cloud_cover,temperature_2m,windspeed_10m,winddirection_10m`
     + `&daily=weathercode,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,windspeed_10m_max,winddirection_10m_dominant,sunrise,sunset`
     + `&current_weather=true&forecast_days=16&timezone=auto`;
-  const r = await fetch(url);
-  if (!r.ok) throw new Error('API error');
-  return r.json();
+  try {
+    const r = await fetch(url);
+    if (!r.ok) {
+      const body = await r.text().catch(()=>'');
+      throw new Error(`Open-Meteo error ${r.status}: ${body.slice(0,120)}`);
+    }
+    return r.json();
+  } catch(e) {
+    if (attempt < 3) {
+      await new Promise(res => setTimeout(res, 800 * attempt));
+      return fetchWeather(lat, lon, attempt + 1);
+    }
+    throw e;
+  }
 }
 
 // ── UI state ───────────────────────────────────────────────────────
@@ -1188,7 +1200,8 @@ function renderWaypoints() {
         <div style="margin-top:4px">
           <div class="wp-loc-row">
             <input class="wp-loc" id="wpLoc-${i}" placeholder="Town, city or postcode" value=""
-              onkeydown="if(event.key==='Enter')wpSearch(${i})">
+              onkeydown="if(event.key==='Enter')wpSearch(${i})"
+              oninput="(function(el){if(!el.value){var r=document.getElementById('wpResults-'+${i});if(r){r.style.display='none';r.innerHTML=''}}})(this)">
             <button class="wp-search" onclick="wpSearch(${i})">Search</button>
           </div>
           <label style="display:flex;align-items:center;gap:5px;font-size:10px;color:var(--dim);cursor:pointer;user-select:none;margin-top:5px">
@@ -1232,23 +1245,38 @@ function wpClearGeo(i) {
 function wpDelete(i) { _tripWaypoints.splice(i,1); if(!_tripWaypoints.length) _tripWaypoints.push({date:'',geo:null}); renderWaypoints(); }
 
 async function wpSearch(i) {
-  const q = document.getElementById(`wpLoc-${i}`).value.trim();
+  const q = document.getElementById(`wpLoc-${i}`)?.value.trim();
   if (!q) return;
   const resDiv = document.getElementById(`wpResults-${i}`);
-  resDiv.style.display = 'block';
-  resDiv.innerHTML = '<div style="padding:7px 10px;font-size:10px;color:var(--dim)">Searching…</div>';
+  if (!resDiv) return;
+
+  // Helper to show styled content in the results div
+  const showRes = (html, hasBorder) => {
+    resDiv.style.background = hasBorder ? 'var(--surface2)' : 'transparent';
+    resDiv.style.border = hasBorder ? '1px solid var(--border)' : 'none';
+    resDiv.style.display = 'block';
+    resDiv.innerHTML = html;
+  };
+
+  showRes('<div style="padding:7px 10px;font-size:10px;color:var(--dim)">Searching…</div>', false);
   try {
     const cs = await geocodeQuery(q);
-    if (!cs.length) { resDiv.innerHTML='<div style="padding:7px 10px;font-size:10px;color:var(--dim)">Not found</div>'; return; }
-    resDiv.innerHTML = cs.map((c,j) =>
-      `<button class="wp-result-item" onclick="wpPick(${i},${j})">${c.name}</button>`
-    ).join('');
+    if (!cs.length) {
+      showRes('<div style="padding:7px 10px;font-size:10px;color:var(--dim)">No results found — try a nearby town or city</div>', true);
+      return;
+    }
     window[`_wpCandidates_${i}`] = cs;
-  } catch(e) { resDiv.innerHTML=`<div style="padding:7px 10px;font-size:10px;color:#f87171">${e.message}</div>`; }
+    showRes(cs.map((c,j) =>
+      `<button class="wp-result-item" onclick="wpPick(${i},${j})">${c.name}</button>`
+    ).join(''), true);
+  } catch(e) {
+    showRes(`<div style="padding:7px 10px;font-size:10px;color:#f87171">Search failed: ${e.message}<br><span style="color:var(--dim)">Check your connection and try again</span></div>`, true);
+  }
 }
 
 function wpPick(i, j) {
-  const geo = window[`_wpCandidates_${i}`][j];
+  const geo = window[`_wpCandidates_${i}`]?.[j];
+  if (!geo) return;
   _tripWaypoints[i].geo = geo;
   _tripWaypoints[i].atSea = false;
   sortWaypoints();
@@ -1301,10 +1329,19 @@ async function executeTripForecast(waypoints, tripName) {
         uniqueGeos.push(w.geo);
     });
     const weatherByKey = {};
-    await Promise.all(uniqueGeos.map(async geo => {
+    // Fetch sequentially to avoid rate limiting when trip has many locations
+    let fetchIdx = 0;
+    for (const geo of uniqueGeos) {
+      fetchIdx++;
+      document.getElementById('main').innerHTML =
+        `<div class="status"><div class="spinner-ring"></div><div>Fetching ${fetchIdx} of ${uniqueGeos.length}: ${geo.name.split(',')[0]}</div></div>`;
       const key = `${geo.lat},${geo.lon}`;
-      weatherByKey[key] = await fetchWeather(geo.lat, geo.lon);
-    }));
+      try {
+        weatherByKey[key] = await fetchWeather(geo.lat, geo.lon);
+      } catch(e) {
+        throw new Error(`Failed to load ${geo.name.split(',')[0]}: ${e.message}`);
+      }
+    }
 
     // Start from today or first waypoint date, whichever is later
     const firstWpDate = waypoints[0].date;
